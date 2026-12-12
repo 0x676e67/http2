@@ -373,7 +373,8 @@ pub enum WindowUpdateRule {
     /// Updates when released capacity reaches `increment`, or the peer's
     /// remaining window falls to `low_window` or below.
     Threshold {
-        /// Minimum accumulated release, in bytes. Zero updates on every release.
+        /// Minimum accumulated release, in bytes. When this is zero, any nonzero
+        /// release that leaves capacity to advertise qualifies for an update.
         increment: u32,
         /// Remaining receive window at which any released capacity is returned.
         low_window: u32,

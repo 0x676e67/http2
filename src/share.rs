@@ -154,8 +154,8 @@ pub struct RecvStream {
 /// window size value. When a data frame is received, the window size is then
 /// decremented by size of the data frame before the data is provided to the
 /// caller. As the caller finishes using the data, [`release_capacity`] must be
-/// called. This will then increment the window size again, allowing the peer to
-/// send more data.
+/// called. This restores capacity locally. The peer can use that capacity
+/// once it receives a `WINDOW_UPDATE`.
 ///
 /// There is also a connection level window as well as the stream level window.
 /// Received data counts against the connection level window as well and calls
@@ -163,31 +163,26 @@ pub struct RecvStream {
 ///
 /// # Sending `WINDOW_UPDATE` frames
 ///
-/// `WINDOW_UPDATE` frames will not be sent out for **every** call to
-/// `release_capacity`, as this would end up slowing down the protocol. Instead,
-/// `http2` waits until the window size is increased to a certain threshold and
-/// then sends out a single `WINDOW_UPDATE` frame representing all the calls to
-/// `release_capacity` since the last `WINDOW_UPDATE` frame.
+/// By default, `http2` accumulates released capacity until it reaches a
+/// threshold based on the remaining window. Clients can set separate rules
+/// for streams and the connection with
+/// [`Builder::window_update_policy`](crate::client::Builder::window_update_policy).
 ///
-/// This essentially batches window updating.
+/// A single `WINDOW_UPDATE` can cover multiple calls to [`release_capacity`].
 ///
 /// # Scenarios
 ///
-/// Following is a basic scenario with an HTTP/2 connection containing a
-/// single active stream.
+/// Consider a stream with a 1024-byte receive window and the default update
+/// policy. The connection has enough capacity throughout this example.
 ///
-/// * A new stream is activated. The receive window is initialized to 1024 (the
-///   value of the initial window size for this connection).
-/// * A `DATA` frame is received containing a payload of 600 bytes.
-/// * The receive window size is reduced to 424 bytes.
-/// * [`release_capacity`] is called with 200.
-/// * The receive window size is now 624 bytes. The peer may send no more than
-///   this.
-/// * A `DATA` frame is received with a payload of 624 bytes.
-/// * The window size is now 0 bytes. The peer may not send any more data.
-/// * [`release_capacity`] is called with 1024.
-/// * The receive window size is now 1024 bytes. The peer may now send more
-///   data.
+/// * The peer sends 600 bytes of `DATA`, leaving 424 bytes in the stream window.
+/// * A call to `release_capacity(200)` falls short of the 212-byte threshold
+///   (half the remaining window), so the peer can still send only 424 bytes.
+/// * The peer sends those 424 bytes and keeps the stream open. Its stream
+///   window is now zero.
+/// * After `release_capacity(824)`, `http2` combines both releases into one
+///   stream `WINDOW_UPDATE` with an increment of 1024 bytes.
+/// * Once the peer receives the update, it can send another 1024 bytes.
 ///
 /// [flow control]: ../index.html#flow-control
 /// [`release_capacity`]: struct.FlowControl.html#method.release_capacity
