@@ -58,6 +58,51 @@ async fn write_continuation_frames() {
 }
 
 #[tokio::test]
+async fn client_header_encoding_policy_selects_literal_bytes() {
+    // "a", "en" and "x" tie, "feedbeef" shrinks, and "@" expands.
+    // The second x value is sensitive and must keep its never-indexed prefix.
+    let default = b"\x82\x87\x41\x81\x1f\x84\x5b\x82\x2d\x5f\
+                    \x40\x81\xf3\x86\x94\xa5\x92\x32\x96\x5f\x1f\x2f\x82\xff\xd7\
+                    \x40\x86\x94\xa5\x92\x32\x96\x5f\x00";
+    let compact = b"\x82\x87\x41\x01a\x84\x5b\x02en\
+                    \x40\x01x\x86\x94\xa5\x92\x32\x96\x5f\x1f\x2f\x01@\
+                    \x40\x86\x94\xa5\x92\x32\x96\x5f\x00";
+    let limited = b"\x82\x87\x41\x81\x1f\x04\x81\x63\x5b\x82\x2d\x5f\
+                    \x40\x81\xf3\x86\x94\xa5\x92\x32\x96\x5f\x1f\x2f\x82\xff\xd7\
+                    \x40\x86\x94\xa5\x92\x32\x96\x5f\x80";
+
+    let mut compact_builder = client::Builder::new();
+    compact_builder.header_encoding_policy(client::HeaderEncodingPolicy::compact());
+    let mut limited_builder = client::Builder::new();
+    limited_builder.header_encoding_policy(client::HeaderEncodingPolicy::limited_indexing());
+    for (builder, block) in [
+        (client::Builder::new(), &default[..]),
+        (compact_builder, &compact[..]),
+        (limited_builder, &limited[..]),
+    ] {
+        let io = mock_io::Builder::new()
+            .handshake()
+            .write(frames::SETTINGS_ACK)
+            .write(&[0, 0, block.len() as u8, 1, 5, 0, 0, 0, 1])
+            .write(block)
+            .read(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+            .build();
+        let (mut client, mut conn) = builder.handshake::<_, Bytes>(io).await.unwrap();
+        let mut sensitive = http::HeaderValue::from_static("@");
+        sensitive.set_sensitive(true);
+        let request = Request::get("https://a/")
+            .header("content-language", "en")
+            .header("x", "feedbeef")
+            .header("x", sensitive)
+            .header("feedbeef", "")
+            .body(())
+            .unwrap();
+        let (response, _) = client.send_request(request, true).unwrap();
+        conn.drive(response).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn client_settings_header_table_size() {
     // A server sets the SETTINGS_HEADER_TABLE_SIZE to 0, test that the
     // client doesn't send indexed headers.
@@ -135,6 +180,90 @@ async fn client_settings_repeated_header_table_size() {
 
     let req2 = client.get("https://http2.akamai.com");
     conn.drive(req2).await.expect("req2");
+}
+
+#[tokio::test]
+async fn unchanged_table_size_follows_both_acks_under_backpressure() {
+    let (io, mut peer) = mock::new();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let io = WriteLog {
+        inner: io,
+        writes: writes.clone(),
+        vectored: false,
+    };
+    let policy = client::HeaderEncodingPolicy::default().signal_unchanged_table_size(true);
+    let (mut client, mut conn) = client::Builder::new()
+        .header_encoding_policy(policy)
+        .header_table_size(4096)
+        .one_frame_per_write(true)
+        .handshake::<_, Bytes>(io)
+        .await
+        .unwrap();
+
+    conn.drive(peer.assert_client_handshake()).await;
+    writes.lock().unwrap().clear();
+    let uri = "https://a/";
+    let _first = client.get(uri);
+    conn.drive(peer.recv_frame(frames::headers(1).request("GET", uri).eos()))
+        .await;
+    // The ACK of our own table setting did not trigger an update.
+    assert_eq!(
+        &writes.lock().unwrap().concat()[9..],
+        b"\x82\x87\x41\x81\x1f\x84"
+    );
+    writes.lock().unwrap().clear();
+
+    for _ in 0..2 {
+        peer.send_frame(frames::settings().header_table_size(4096))
+            .await;
+    }
+    let _second = client.get(uri);
+    let _third = client.get(uri);
+    // Stall partway through the first ACK, with the second still pending.
+    conn.drive(peer.buffer_bytes(4)).await;
+    peer.unbounded_bytes().await;
+    conn.drive(async {
+        peer.recv_frame(frames::settings_ack()).await;
+        peer.recv_frame(frames::settings_ack()).await;
+        for id in [3, 5] {
+            peer.recv_frame(frames::headers(id).request("GET", uri).eos())
+                .await;
+        }
+    })
+    .await;
+    let bytes = writes.lock().unwrap().concat();
+    assert_eq!(
+        bytes,
+        [
+            frames::SETTINGS_ACK,
+            frames::SETTINGS_ACK,
+            &[0, 0, 7, 1, 5, 0, 0, 0, 3],
+            b"\x3f\xe1\x1f\x82\x87\xbe\x84",
+            &[0, 0, 4, 1, 5, 0, 0, 0, 5],
+            b"\x82\x87\xbe\x84",
+        ]
+        .concat()
+    );
+}
+
+#[tokio::test]
+async fn server_ignores_unchanged_table_size() {
+    let io = mock_io::Builder::new()
+        .read(MAGIC_PREFACE)
+        .read(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 16, 0])
+        .write(frames::SETTINGS)
+        .write(frames::SETTINGS_ACK)
+        .read(frames::SETTINGS_ACK)
+        .read(&[
+            0, 0, 6, 1, 5, 0, 0, 0, 1, 0x82, 0x87, 0x41, 0x81, 0x1f, 0x84,
+        ])
+        .write(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+        .build();
+
+    let mut server = server::handshake(io).await.unwrap();
+    let (_, mut stream) = server.accept().await.unwrap().unwrap();
+    stream.send_response(Response::new(()), true).unwrap();
+    assert!(server.accept().await.is_none());
 }
 
 #[tokio::test]

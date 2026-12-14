@@ -8,6 +8,7 @@ use self::framed_read::FramedRead;
 use self::framed_write::FramedWrite;
 
 use crate::frame::{self, Data, Frame};
+use crate::hpack::HeaderEncodingPolicy;
 use crate::proto::Error;
 
 use bytes::Buf;
@@ -181,6 +182,10 @@ impl<T, B> Codec<T, B> {
     /// call, including bytes of frames that are partial or ignored.
     pub(crate) fn take_read_activity(&mut self) -> bool {
         self.framed_write().take_read_activity()
+    }
+
+    pub(crate) fn set_header_encoding_policy(&mut self, policy: HeaderEncodingPolicy) {
+        self.framed_write().set_header_encoding_policy(policy);
     }
 }
 

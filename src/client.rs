@@ -147,6 +147,7 @@ pub use crate::frame::{
     Priorities, PrioritiesBuilder, Priority, PseudoId, PseudoOrder, PseudoOrderBuilder, SettingId,
     SettingsOrder, SettingsOrderBuilder, StreamDependency,
 };
+pub use crate::hpack::HeaderEncodingPolicy;
 
 #[cfg(feature = "tracing")]
 use ::tracing::Instrument;
@@ -390,6 +391,7 @@ pub struct Builder {
 
     /// Initial target receive window size for locally initiated streams.
     initial_target_stream_window_size: Option<u32>,
+    header_encoding_policy: HeaderEncodingPolicy,
 }
 
 #[derive(Debug)]
@@ -720,6 +722,7 @@ impl Builder {
             preface_ping: None,
             preface_ping_timeout: None,
             initial_target_stream_window_size: None,
+            header_encoding_policy: HeaderEncodingPolicy::default(),
         }
     }
 
@@ -1576,6 +1579,49 @@ impl Builder {
         self.preface_ping_timeout = Some(timeout);
         self
     }
+
+    /// Sets the HPACK policy for request headers and trailers on new connections.
+    ///
+    /// By default, the encoder looks up only the first value of each field
+    /// and uses Huffman coding for every nonempty literal name and value.
+    /// The default policy can still use a static table index for an exact
+    /// match such as `accept-encoding: gzip, deflate`, even when the value
+    /// is marked sensitive.
+    ///
+    /// Both optional policies look up each value separately.
+    /// [Compact mode](HeaderEncodingPolicy::compact) uses Huffman coding only
+    /// when it saves bytes. [Limited indexing](HeaderEncodingPolicy::limited_indexing)
+    /// uses it for every literal, including empty strings, and always sends
+    /// `:path` as a literal without indexing.
+    ///
+    /// Compact mode can index unmarked `Authorization` and `Cookie` values.
+    /// Limited indexing sends all `Authorization` values and any `Cookie` value
+    /// shorter than 20 bytes as never-indexed literals. Both policies honor
+    /// [`set_sensitive(true)`](http::HeaderValue::set_sensitive) on each value.
+    ///
+    /// All policies ignore unchanged table sizes by default. Use
+    /// [`HeaderEncodingPolicy::signal_unchanged_table_size`] to signal an
+    /// explicit repeat from the peer on the next field block.
+    /// Pass [`HeaderEncodingPolicy::default()`] to reset the policy.
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), http2::Error> {
+    /// use bytes::Bytes;
+    /// use http2::client::{Builder, HeaderEncodingPolicy};
+    ///
+    /// # let (io, _peer) = tokio::io::duplex(1024);
+    /// let (sender, connection) = Builder::new()
+    ///     .header_encoding_policy(HeaderEncodingPolicy::compact())
+    ///     .handshake::<_, Bytes>(io)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn header_encoding_policy(&mut self, policy: HeaderEncodingPolicy) -> &mut Self {
+        self.header_encoding_policy = policy;
+        self
+    }
 }
 
 impl Default for Builder {
@@ -1675,6 +1721,7 @@ where
         // https://www.rfc-editor.org/rfc/rfc9113.html#section-3.4
         let mut codec = Codec::new(io);
         codec.buffer_client_magic(CLIENT_MAGIC);
+        codec.set_header_encoding_policy(builder.header_encoding_policy);
 
         if let Some(max) = builder.settings.max_frame_size() {
             codec.set_max_recv_frame_size(max as usize);
