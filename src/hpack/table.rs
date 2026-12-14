@@ -1,4 +1,4 @@
-use super::Header;
+use super::{Header, encoder::EncodingMode};
 
 use fnv::FnvHasher;
 use http::header;
@@ -36,6 +36,10 @@ pub enum Index {
 
     // The header is not indexed by this table
     NotIndexed(Header),
+
+    // An incremental literal whose entry did not fit. Only this literal
+    // can use the name index captured before eviction.
+    Oversized(Option<usize>, Header),
 }
 
 #[derive(Debug)]
@@ -53,6 +57,11 @@ struct Pos {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 struct HashValue(usize);
+
+enum NameProbe {
+    Occupied(usize),
+    Vacant { dist: usize, probe: usize },
+}
 
 const MAX_SIZE: usize = 1 << 16;
 const DYN_OFFSET: usize = 62;
@@ -114,26 +123,24 @@ impl Table {
             Name(_, ref h) => h,
             Inserted(idx) => &self.slots[idx].header,
             InsertedValue(_, idx) => &self.slots[idx].header,
-            NotIndexed(ref h) => h,
+            NotIndexed(ref h) | Oversized(_, ref h) => h,
         }
     }
 
-    pub fn resolve_idx(&self, index: &Index) -> usize {
+    pub fn resolve_idx(&self, index: &Index) -> Option<usize> {
         use self::Index::*;
 
         match *index {
-            Indexed(idx, ..) => idx,
-            Name(idx, ..) => idx,
-            Inserted(idx) => idx + DYN_OFFSET,
-            InsertedValue(_name_idx, slot_idx) => slot_idx + DYN_OFFSET,
-            NotIndexed(_) => panic!("cannot resolve index"),
+            Indexed(idx, ..) | Name(idx, ..) => Some(idx),
+            Inserted(idx) | InsertedValue(_, idx) => Some(idx + DYN_OFFSET),
+            NotIndexed(_) | Oversized(..) => None,
         }
     }
 
     /// Index the header in the HPACK table.
     pub fn index(&mut self, header: Header) -> Index {
         // Check the static table
-        let statik = index_static(&header);
+        let statik = index_static(&header, false);
 
         // Don't index certain headers. This logic is borrowed from nghttp2.
         if header.skip_value_index() {
@@ -154,13 +161,25 @@ impl Table {
             return Index::new(statik, header);
         }
 
-        self.index_dynamic(header, statik)
+        self.index_dynamic(header, statik, EncodingMode::Default)
     }
 
-    fn index_dynamic(&mut self, header: Header, statik: Option<(usize, bool)>) -> Index {
+    fn index_dynamic(
+        &mut self,
+        header: Header,
+        statik: Option<(usize, bool)>,
+        mode: EncodingMode,
+    ) -> Index {
+        const MIN_INDEXING_CAPACITY: usize = 128;
+
         debug_assert!(self.assert_valid_state("one"));
 
-        if header.len() + self.size < self.max_size || !header.is_sensitive() {
+        // A table shrink can leave a full match that no longer qualifies
+        // for insertion. In that case, probe without reserving space.
+        let allow_insert = mode != EncodingMode::LimitedIndexing
+            || (self.max_size >= MIN_INDEXING_CAPACITY && header.len() <= self.max_size / 2);
+
+        if allow_insert && (header.len() + self.size < self.max_size || !header.is_sensitive()) {
             // Only grow internal storage if needed
             self.reserve_one();
         }
@@ -174,53 +193,43 @@ impl Table {
 
         let hash = hash_header(&header);
 
-        let desired_pos = desired_pos(self.mask, hash);
-        let mut probe = desired_pos;
-        let mut dist = 0;
-
-        // Start at the ideal position, checking all slots
-        probe_loop!(probe < self.indices.len(), {
-            if let Some(pos) = self.indices[probe] {
-                // The slot is already occupied, but check if it has a lower
-                // displacement.
-                let their_dist = probe_distance(self.mask, pos.hash, probe);
-
-                let slot_idx = pos.index.wrapping_add(self.inserted);
-
-                if their_dist < dist {
-                    // Index robinhood
-                    return self.index_vacant(header, hash, dist, probe, statik);
-                } else if pos.hash == hash && self.slots[slot_idx].header.name() == header.name() {
-                    // Matching name, check values
-                    return self.index_occupied(header, hash, pos.index, statik.map(|(n, _)| n));
-                }
-            } else {
-                return self.index_vacant(header, hash, dist, probe, statik);
+        match self.probe_name(&header, hash) {
+            NameProbe::Occupied(first) => self.index_occupied(
+                header,
+                hash,
+                first,
+                statik.map(|(n, _)| n),
+                mode,
+                allow_insert,
+            ),
+            NameProbe::Vacant { .. } if !allow_insert => Index::new(statik, header),
+            NameProbe::Vacant { dist, probe } => {
+                self.index_vacant(header, hash, dist, probe, statik)
             }
-
-            dist += 1;
-        });
+        }
     }
 
     fn index_occupied(
         &mut self,
         header: Header,
         hash: HashValue,
-        mut index: usize,
+        first: usize,
         statik: Option<usize>,
+        mode: EncodingMode,
+        allow_insert: bool,
     ) -> Index {
         debug_assert!(self.assert_valid_state("top"));
 
-        // There already is a match for the given header name. Check if a value
-        // matches. The header will also only be inserted if the table is not at
-        // capacity.
+        // The chain runs from oldest to newest. Search all values before
+        // choosing a name and keep the tail for linking the new entry.
+        let mut index = first;
         loop {
             // Compute the real index into the VecDeque
             let real_idx = index.wrapping_add(self.inserted);
 
             if self.slots[real_idx].header.value_eq(&header) {
                 // We have a full match!
-                return Index::Indexed(real_idx + DYN_OFFSET, header);
+                return Index::dynamic_match(real_idx + DYN_OFFSET, header);
             }
 
             if let Some(next) = self.slots[real_idx].next {
@@ -232,6 +241,17 @@ impl Table {
                 // Should we assert this?
                 // debug_assert!(statik.is_none());
                 return Index::Name(real_idx + DYN_OFFSET, header);
+            }
+
+            // Capture the name before eviction can advance the chain head.
+            let name_index = if mode == EncodingMode::LimitedIndexing {
+                first.wrapping_add(self.inserted) + DYN_OFFSET
+            } else {
+                statik.unwrap_or(real_idx + DYN_OFFSET)
+            };
+
+            if !allow_insert {
+                return Index::Name(name_index, header);
             }
 
             self.update_size(header.len(), Some(index));
@@ -252,14 +272,7 @@ impl Table {
 
             debug_assert!(self.assert_valid_state("bottom"));
 
-            // Even if the previous header was evicted, we can still reference
-            // it when inserting the new one...
-            return if let Some(n) = statik {
-                // If name is in static table, use it instead
-                Index::InsertedValue(n, 0)
-            } else {
-                Index::InsertedValue(real_idx + DYN_OFFSET, 0)
-            };
+            return Index::InsertedValue(name_index, 0);
         }
     }
 
@@ -348,12 +361,7 @@ impl Table {
         self.max_size = size;
 
         if size == 0 {
-            self.size = 0;
-
-            self.indices.fill(None);
-
-            self.slots.clear();
-            self.inserted = 0;
+            self.clear();
         } else {
             self.converge(None);
         }
@@ -614,6 +622,111 @@ impl Table {
 
         true
     }
+
+    pub(super) fn index_per_value(&mut self, mut header: Header, mode: EncodingMode) -> Index {
+        const MIN_INDEXED_COOKIE_LEN: usize = 20;
+
+        if mode == EncodingMode::LimitedIndexing
+            && let Header::Field { name, value } = &mut header
+            && (*name == header::AUTHORIZATION
+                || (*name == header::COOKIE && value.len() < MIN_INDEXED_COOKIE_LEN))
+        {
+            value.set_sensitive(true);
+        }
+
+        let name_only = header.is_sensitive()
+            || (mode == EncodingMode::LimitedIndexing && matches!(header, Header::Path(_)));
+        let statik = index_static(&header, name_only);
+
+        // Both literal forms can reference a name. Only sensitive values
+        // need the never-indexed prefix when the encoder writes the field.
+        // https://www.rfc-editor.org/rfc/rfc7541.html#section-6.2.2
+        // https://www.rfc-editor.org/rfc/rfc7541.html#section-6.2.3
+        if name_only {
+            return match self.name_index(&header, statik, mode) {
+                Some(index) => Index::Name(index, header),
+                None => Index::NotIndexed(header),
+            };
+        }
+
+        // All ordinary static entries except Accept-Encoding, plus
+        // :authority, have empty values.
+        // https://www.rfc-editor.org/rfc/rfc7541.html#appendix-A
+        if let Some((index, exact)) = statik
+            && (exact || matches!(index, 1 | 15 | 17..=61) && header.value_slice().is_empty())
+        {
+            return Index::Indexed(index, header);
+        }
+
+        if !matches!(header, Header::Field { .. } | Header::Authority(_)) {
+            return Index::new(statik, header);
+        }
+
+        if mode == EncodingMode::Compact && header.len() > self.max_size {
+            // An oversized insertion empties the table, but the literal
+            // can still refer to a name from the table before eviction.
+            // https://www.rfc-editor.org/rfc/rfc7541.html#section-4.4
+            let name = self.name_index(&header, statik, mode);
+            self.clear();
+            return Index::Oversized(name, header);
+        }
+
+        self.index_dynamic(header, statik, mode)
+    }
+
+    fn name_index(
+        &self,
+        header: &Header,
+        statik: Option<(usize, bool)>,
+        mode: EncodingMode,
+    ) -> Option<usize> {
+        let static_index = statik.map(|(index, _)| index);
+        let prefer_oldest =
+            mode == EncodingMode::LimitedIndexing && !matches!(header, Header::Path(_));
+        if self.slots.is_empty() || (!prefer_oldest && static_index.is_some()) {
+            return static_index;
+        }
+
+        let NameProbe::Occupied(first) = self.probe_name(header, hash_header(header)) else {
+            return static_index;
+        };
+        let mut slot = first.wrapping_add(self.inserted);
+        if !prefer_oldest {
+            while let Some(next) = self.slots[slot].next {
+                slot = next.wrapping_add(self.inserted);
+            }
+        }
+        Some(slot + DYN_OFFSET)
+    }
+
+    fn clear(&mut self) {
+        self.size = 0;
+        self.indices.fill(None);
+        self.slots.clear();
+        self.inserted = 0;
+    }
+
+    fn probe_name(&self, header: &Header, hash: HashValue) -> NameProbe {
+        let mut probe = desired_pos(self.mask, hash);
+        let mut dist = 0;
+
+        probe_loop!(probe < self.indices.len(), {
+            let Some(pos) = self.indices[probe] else {
+                break;
+            };
+            // A smaller displacement marks the insertion point in Robin Hood hashing.
+            if probe_distance(self.mask, pos.hash, probe) < dist {
+                break;
+            }
+            let slot = pos.index.wrapping_add(self.inserted);
+            if pos.hash == hash && self.slots[slot].header.name() == header.name() {
+                return NameProbe::Occupied(pos.index);
+            }
+            dist += 1;
+        });
+
+        NameProbe::Vacant { dist, probe }
+    }
 }
 
 #[cfg(test)]
@@ -635,6 +748,24 @@ impl Index {
             None => Index::NotIndexed(e),
             Some((n, true)) => Index::Indexed(n, e),
             Some((n, false)) => Index::Name(n, e),
+        }
+    }
+
+    /// Index for a full match in the dynamic table.
+    ///
+    /// A sensitive header must not become an index reference: whether its
+    /// value is already in the table depends on earlier, possibly
+    /// attacker-influenced, headers, so a short index versus a literal would
+    /// leak equality through the encoded length.
+    /// https://www.rfc-editor.org/rfc/rfc7541.html#section-7.1
+    /// Reuse the name index and emit a never-indexed literal instead,
+    /// leaving the table untouched. The default policy still indexes
+    /// static full matches.
+    fn dynamic_match(n: usize, header: Header) -> Index {
+        if header.is_sensitive() {
+            Index::Name(n, header)
+        } else {
+            Index::Indexed(n, header)
         }
     }
 }
@@ -668,21 +799,16 @@ fn hash_header(header: &Header) -> HashValue {
 }
 
 /// Checks the static table for the header. If found, returns the index and a
-/// boolean representing if the value matched as well.
-fn index_static(header: &Header) -> Option<(usize, bool)> {
+/// boolean representing if the value matched as well. A name-only lookup
+/// never reports a full match for sensitive fields or literal paths.
+fn index_static(header: &Header, name_only: bool) -> Option<(usize, bool)> {
     match *header {
         Header::Field {
             ref name,
             ref value,
         } => match *name {
             header::ACCEPT_CHARSET => Some((15, false)),
-            header::ACCEPT_ENCODING => {
-                if value == "gzip, deflate" {
-                    Some((16, true))
-                } else {
-                    Some((16, false))
-                }
-            }
+            header::ACCEPT_ENCODING => Some((16, !name_only && value == "gzip, deflate")),
             header::ACCEPT_LANGUAGE => Some((17, false)),
             header::ACCEPT_RANGES => Some((18, false)),
             header::ACCEPT => Some((19, false)),
@@ -742,7 +868,8 @@ fn index_static(header: &Header) -> Option<(usize, bool)> {
             _ => Some((6, false)),
         },
         Header::Path(ref v) => match &**v {
-            "/" => Some((4, true)),
+            "/" => Some((4, !name_only)),
+            _ if name_only => Some((5, false)),
             "/index.html" => Some((5, true)),
             _ => Some((4, false)),
         },

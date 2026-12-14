@@ -40,6 +40,15 @@ pub fn encode(src: &[u8], dst: &mut BytesMut) {
     }
 }
 
+/// Returns the padded byte length, or `None` if the bit count overflows.
+pub(crate) fn encoded_len(src: &[u8]) -> Option<usize> {
+    src.iter()
+        .try_fold(0usize, |bits, &byte| {
+            bits.checked_add(usize::from(ENCODE_CODE_LENGTHS[usize::from(byte)]))
+        })
+        .map(|bits| bits.div_ceil(8))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

@@ -657,6 +657,10 @@ impl<T, B> FramedWrite<T, B> {
     pub(crate) fn take_read_activity(&mut self) -> bool {
         std::mem::take(&mut self.read_activity)
     }
+
+    pub(super) fn set_header_encoding_policy(&mut self, policy: hpack::HeaderEncodingPolicy) {
+        self.encoder.hpack.set_policy(policy);
+    }
 }
 
 impl<T: AsyncRead + Unpin, B> AsyncRead for FramedWrite<T, B> {

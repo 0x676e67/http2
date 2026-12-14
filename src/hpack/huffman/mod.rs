@@ -4,6 +4,7 @@ mod table;
 
 pub use self::decode::decode;
 pub use self::encode::encode;
+pub(crate) use self::encode::encoded_len;
 
 #[cfg(test)]
 mod test {
