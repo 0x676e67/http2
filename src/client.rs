@@ -349,7 +349,7 @@ pub struct Builder {
     max_write_buffer_size: Option<usize>,
 
     /// Maximum number of locally reset streams to keep at a time.
-    reset_stream_max: usize,
+    reset_stream_max: Option<usize>,
 
     /// Maximum number of remotely reset streams to allow in the pending
     /// accept queue.
@@ -706,7 +706,7 @@ impl Builder {
             one_frame_per_write: false,
             max_write_buffer_size: None,
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
-            reset_stream_max: proto::DEFAULT_RESET_STREAM_MAX,
+            reset_stream_max: None,
             pending_accept_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,
             initial_target_connection_window_size: None,
             initial_max_send_streams: usize::MAX,
@@ -1068,7 +1068,7 @@ impl Builder {
     /// to implement the behavior. This state grows linearly with the number of
     /// streams that are locally reset.
     ///
-    /// The `max_concurrent_reset_streams` setting configures sets an upper
+    /// The `max_concurrent_reset_streams` setting sets an upper
     /// bound on the amount of state that is maintained. When this max value is
     /// reached, the oldest reset stream is purged from memory.
     ///
@@ -1076,7 +1076,9 @@ impl Builder {
     /// received for that stream will result in a connection level protocol
     /// error, forcing the connection to terminate.
     ///
-    /// The default value is currently 50.
+    /// The default is twice the configured
+    /// [maximum concurrent streams](Self::max_concurrent_streams), with a
+    /// minimum of 50. If neither limit is set, the default is 8192.
     ///
     /// # Examples
     ///
@@ -1098,7 +1100,7 @@ impl Builder {
     /// # pub fn main() {}
     /// ```
     pub fn max_concurrent_reset_streams(&mut self, max: usize) -> &mut Self {
-        self.reset_stream_max = max;
+        self.reset_stream_max = Some(max);
         self
     }
 
