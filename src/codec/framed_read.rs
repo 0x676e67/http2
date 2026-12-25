@@ -24,6 +24,9 @@ const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
 
 const MAX_FIELDS_HINT: usize = 64;
 
+/// The number of fields an empty `HeaderMap` makes room for on its first insert.
+const DEFAULT_FIELDS_CAPACITY: usize = 6;
+
 #[derive(Debug)]
 pub struct FramedRead<T> {
     inner: InnerFramedRead<T, LengthDelimitedCodec>,
@@ -158,6 +161,16 @@ impl FrameDecoder {
     fn decode(&mut self, bytes: BytesMut) -> Result<Option<Frame>, Error> {
         decode_frame(self, bytes)
     }
+
+    fn fields_capacity(&self) -> usize {
+        // Let small maps grow on first insert so callers can add fields
+        // such as gRPC trailers without immediately reallocating.
+        if self.fields_hint > DEFAULT_FIELDS_CAPACITY {
+            self.fields_hint
+        } else {
+            0
+        }
+    }
 }
 
 /// Decodes a frame.
@@ -186,7 +199,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             $bytes.advance(frame::HEADER_LEN);
 
             // Parse the header frame w/o parsing the payload
-            let (mut frame, mut payload) = match frame::$frame::load($head, $bytes, decoder.fields_hint) {
+            let (mut frame, mut payload) = match frame::$frame::load($head, $bytes, decoder.fields_capacity()) {
                 Ok(res) => res,
                 Err(_e) => {
                     proto_err!(conn: "failed to load frame; err={:?}", _e);
@@ -605,5 +618,23 @@ mod tests {
             decode_fields(&mut decoder, id, 1000);
         }
         assert_eq!(decoder.fields_hint, MAX_FIELDS_HINT);
+    }
+
+    #[test]
+    fn small_header_blocks_reserve_no_less_than_an_empty_map() {
+        let mut decoder = FrameDecoder::new(DEFAULT_MAX_FRAME_SIZE as usize);
+
+        // A gRPC response alternates two header fields and one trailer field.
+        for id in (1..40).step_by(2) {
+            decode_fields(&mut decoder, id, 2);
+            decode_fields(&mut decoder, id, 1);
+        }
+        assert_eq!(decoder.fields_hint, 2);
+
+        let mut fields = decode_fields(&mut decoder, 41, 2);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields.capacity(), DEFAULT_FIELDS_CAPACITY);
+        fields.insert("grpc-status", "0".parse().unwrap());
+        assert_eq!(fields.capacity(), DEFAULT_FIELDS_CAPACITY);
     }
 }
