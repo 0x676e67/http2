@@ -187,6 +187,19 @@ async fn semantic_error_keeps_the_dynamic_table_synchronized() {
 }
 
 #[tokio::test]
+async fn discarded_regular_field_still_precedes_pseudo_header_in_continuation() {
+    // "x: a" takes 34 decoded bytes, so it never enters the header map.
+    let mut input = headers(0, &[0x00, 0x01, b'x', 0x01, b'a']);
+    input.extend_from_slice(&continuation(0x4, &[0x88])); // :status 200
+    let mut builder = mock_io::Builder::new();
+    builder.read(&input);
+    let mut codec = Codec::new(builder.build());
+    codec.set_max_recv_header_list_size(33);
+
+    assert_stream_protocol_error(codec.next().await.unwrap().unwrap_err(), 1);
+}
+
+#[tokio::test]
 async fn malformed_dynamic_entries_count_toward_header_list_limits() {
     let mut payload = vec![
         0x40, 0x01, b'X', 0x01, b'a', // malformed indexed literal at index 62
