@@ -919,7 +919,14 @@ impl Prioritize {
                     Frame::Data(frame)
                 }
                 Some(Frame::PushPromise(pp)) => {
-                    let mut pushed = stream.store_mut().find_mut(&pp.promised_id()).unwrap();
+                    let Some(mut pushed) = stream.store_mut().find_mut(&pp.promised_id()) else {
+                        // GOAWAY can unlink the promised stream before this frame is sent.
+                        if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
+                            self.pending_send.push(&mut stream);
+                        }
+                        counts.transition_after(stream);
+                        continue;
+                    };
                     pushed.is_pending_push = false;
                     // Transition stream from pending_push to pending_open
                     // if possible
