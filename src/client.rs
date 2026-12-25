@@ -1336,8 +1336,11 @@ impl Builder {
     ///
     /// Small DATA frames consume this budget. The budget is restored when
     /// buffered frames are consumed by the application, while sufficiently
-    /// large frames may also restore budget. Empty DATA frames are limited
-    /// separately and do not consume this budget.
+    /// large frames may also restore budget.
+    ///
+    /// Each connection allows up to 100 consecutive empty DATA frames
+    /// without END_STREAM. Padding-only frames count as empty. Receiving a
+    /// nonempty payload resets the counter.
     ///
     /// When this budget is exhausted, the connection is closed with
     /// `ENHANCE_YOUR_CALM`.
