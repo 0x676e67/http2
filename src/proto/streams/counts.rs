@@ -158,6 +158,20 @@ impl Counts {
         self.num_recv_empty_data_frames = 0;
     }
 
+    /// Accounts for DATA that was discarded without buffering.
+    pub fn record_discarded_data_frame(
+        &mut self,
+        payload_len: usize,
+    ) -> Result<(), BudgetExhausted> {
+        // Empty frames still count toward their own limit, and large frames
+        // still replenish the budget. Small non-empty frames need no charge
+        // because their framing overhead is no longer held in memory.
+        if payload_len == 0 || payload_len >= DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
+            self.record_data_frame(payload_len)?;
+        }
+        Ok(())
+    }
+
     /// Returns true when the next opened stream will reach capacity of outbound streams
     ///
     /// The number of client send streams is incremented in prioritize; send_request has to guess if
@@ -494,6 +508,19 @@ mod tests {
             counts.record_data_frame(1).unwrap();
             counts.release_data_frame(1);
         }
+    }
+
+    #[test]
+    fn discarded_data_only_replenishes_the_budget_for_large_frames() {
+        let mut counts = counts();
+        let threshold = DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD;
+        counts.data_frame_budget = Budget::new(threshold - 1);
+        counts.record_data_frame(1).unwrap();
+
+        counts.record_discarded_data_frame(1).unwrap();
+        assert_eq!(counts.data_frame_budget.available(), 0);
+        counts.record_discarded_data_frame(threshold + 1).unwrap();
+        assert_eq!(counts.data_frame_budget.available(), 1);
     }
 
     #[test]
