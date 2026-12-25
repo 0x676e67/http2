@@ -497,6 +497,10 @@ impl Headers {
     pub(crate) fn is_malformed(&self) -> bool {
         self.header_block.is_malformed
     }
+
+    pub(crate) fn decoded_size(&self) -> usize {
+        self.header_block.decoded_size
+    }
 }
 
 impl<T> From<Headers> for Frame<T> {
@@ -1302,10 +1306,7 @@ mod test {
         headers
             .load_hpack(&mut payload, 1024, &mut decoder)
             .unwrap();
-        assert_eq!(
-            headers.header_block.decoded_size,
-            method.len() + protocol.len()
-        );
+        assert_eq!(headers.decoded_size(), method.len() + protocol.len());
 
         let path: hpack::Header = hpack::Header::Path(BytesStr::from("/"));
         encoder.encode(std::iter::once(path.clone().into()), &mut payload);
@@ -1313,7 +1314,7 @@ mod test {
             .load_hpack(&mut payload, 1024, &mut decoder)
             .unwrap();
         assert_eq!(
-            headers.header_block.decoded_size,
+            headers.decoded_size(),
             method.len() + protocol.len() + path.len()
         );
     }
